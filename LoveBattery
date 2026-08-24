@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""LoveBattery — clean, one-command Linux battery diagnostics."""
+from __future__ import annotations
+
+import argparse, glob, json, os, re, shutil, subprocess, sys, time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
+GREEN, YELLOW, RED, CYAN = "\033[32m", "\033[33m", "\033[31m", "\033[36m"
+VERSION = 3
+
+def run(command: list[str], timeout: float = 2.5) -> str:
+    if not shutil.which(command[0]): return ""
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False).stdout.strip()
+    except (OSError, subprocess.SubprocessError): return ""
+
+def read(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as handle: return handle.read().strip()
+    except (OSError, ValueError): return ""
+
+def number(path: str) -> float | None:
+    try:
+        value = read(path); return float(value) if value else None
+    except ValueError: return None
+
+def numeric(value: str) -> float | None:
+    try:
+        result = float(value); return result if result >= 0 else None
+    except (TypeError, ValueError): return None
+
+def human_duration(seconds: float | None) -> str:
+    if seconds is None or seconds <= 0: return "—"
+    minutes = int(seconds // 60); return f"{minutes // 60}h {minutes % 60:02d}m"
+
+def one_decimal(value: float | None, suffix: str = "") -> str:
+    return "—" if value is None else f"{value:.1f}{suffix}"
+
+@dataclass
+class Battery:
+    name: str
+    status: str = "Unknown"
+    capacity: float | None = None
+    health: float | None = None
+    power_w: float | None = None
+    energy_now_wh: float | None = None
+    energy_full_wh: float | None = None
+    voltage_v: float | None = None
+    time_seconds: float | None = None
+    cycles: int | None = None
+
+def battery_from_sysfs(path: str) -> Battery:
+    def val(name: str) -> float | None: return number(os.path.join(path, name))
+    name, status = os.path.basename(path), read(os.path.join(path, "status")) or "Unknown"
+    capacity = val("capacity")
+    voltage_uv = val("voltage_now") or val("voltage_avg")
+    voltage_v = voltage_uv / 1_000_000 if voltage_uv else None
+    energy_now, energy_full = val("energy_now"), val("energy_full")
+    energy_design, power = val("energy_full_design"), val("power_now")
+    if energy_now is None and (charge := val("charge_now")) is not None and voltage_v: energy_now = charge * voltage_v
+    if energy_full is None and (charge := val("charge_full")) is not None and voltage_v: energy_full = charge * voltage_v
+    if energy_design is None and (charge := val("charge_full_design")) is not None and voltage_v: energy_design = charge * voltage_v
+    if power is None and (current := val("current_now")) is not None and voltage_v: power = current * voltage_v
+    now_wh = energy_now / 1_000_000 if energy_now is not None else None
+    full_wh = energy_full / 1_000_000 if energy_full is not None else None
+    design_wh = energy_design / 1_000_000 if energy_design is not None else None
+    power_w = power / 1_000_000 if power is not None else None
+    health = full_wh / design_wh * 100 if full_wh and design_wh else None
+    estimate = now_wh / power_w * 3600 if status.lower() == "discharging" and now_wh and power_w and power_w > 0 else None
+    cycles = val("cycle_count")
+    return Battery(name, status, capacity, health, power_w, now_wh, full_wh, voltage_v, estimate, int(cycles) if cycles is not None else None)
+
+def batteries(sysfs_root: str) -> list[Battery]:
+    return [battery_from_sysfs(path) for path in glob.glob(os.path.join(sysfs_root, "*"))
+            if read(os.path.join(path, "type")) == "Battery" or os.path.basename(path).startswith("BAT")]
+
+def ac_connected(sysfs_root: str) -> bool | None:
+    states = []
+    for path in glob.glob(os.path.join(sysfs_root, "*")):
+        if read(os.path.join(path, "type")).lower() in {"mains", "usb", "usb_c", "wireless"}:
+            online = read(os.path.join(path, "online"))
+            if online in {"0", "1"}: states.append(online == "1")
+    if states: return any(states)
+    statuses = {b.status.lower() for b in batteries(sysfs_root)}
+    if statuses & {"charging", "full", "not charging"}: return True
+    if "discharging" in statuses: return False
+    return None
+
+def profile() -> str: return run(["powerprofilesctl", "get"]) or "unavailable"
+
+def thermal() -> tuple[list[dict[str, Any]], str]:
+    temps = []
+    for zone in glob.glob("/sys/class/thermal/thermal_zone*"):
+        value = number(os.path.join(zone, "temp"))
+        if value is not None:
+            value = value / 1000 if value > 500 else value
+            temps.append({"name": read(os.path.join(zone, "type")) or os.path.basename(zone), "celsius": round(value, 1)})
+    fan = "—"
+    for path in glob.glob("/sys/class/hwmon/hwmon*/fan*_input"):
+        value = number(path)
+        if value and value > 0: fan = f"{int(value)} RPM"; break
+    return temps, fan
+
+def cpu_governor() -> str:
+    return read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor") or "unavailable"
+
+def proc_sample() -> tuple[dict[int, tuple[str, int, int]], tuple[int, int]]:
+    processes = {}
+    for path in glob.glob("/proc/[0-9]*/stat"):
+        try:
+            text = read(path)
+            end = text.rfind(")")
+            pid, name, fields = int(text[:text.find(" ")]), text[text.find("(") + 1:end], text[end + 2:].split()
+            ticks = int(fields[11]) + int(fields[12])
+            statm = read(path.rsplit("/", 1)[0] + "/statm").split()
+            processes[pid] = (name, ticks, int(statm[1]) * os.sysconf("SC_PAGE_SIZE") if len(statm) > 1 else 0)
+        except (IndexError, OSError, ValueError): pass
+    values = [int(v) for v in read("/proc/stat").splitlines()[0].split()[1:]]
+    idle = values[3] + (values[4] if len(values) > 4 else 0)
+    return processes, (sum(values), idle)
+
+def process_activity(duration: float, limit: int) -> tuple[list[dict[str, Any]], float | None]:
+    first, cpu_first = proc_sample(); time.sleep(max(0, duration)); second, cpu_second = proc_sample()
+    total_delta, idle_delta = cpu_second[0] - cpu_first[0], cpu_second[1] - cpu_first[1]
+    activity = (total_delta - idle_delta) / total_delta * 100 if total_delta > 0 else None
+    cores, rows = os.cpu_count() or 1, []
+    for pid, (name, ticks, rss) in second.items():
+        if pid == os.getpid() or pid not in first or total_delta <= 0: continue
+        cpu = max(0.0, (ticks - first[pid][1]) / total_delta * 100 * cores)
+        memory = rss / 1048576
+        if cpu > 0 or memory > 0:
+            rows.append({"pid": pid, "command": name[:28], "cpu_percent": round(cpu, 1), "memory_mib": round(memory, 1), "_score": cpu + memory / 1024 * .15})
+    rows.sort(key=lambda row: row["_score"], reverse=True)
+    for row in rows: row.pop("_score")
+    return rows[:limit], round(activity, 1) if activity is not None else None
+
+def memory_summary() -> dict[str, float | None]:
+    data = {}
+    for line in read("/proc/meminfo").splitlines():
+        key, _, value = line.partition(":")
+        try: data[key] = float(value.split()[0]) / 1024
+        except (IndexError, ValueError): pass
+    total, available = data.get("MemTotal"), data.get("MemAvailable")
+    used = total - available if total is not None and available is not None else None
+    return {"used_mib": round(used, 1) if used is not None else None, "total_mib": round(total, 1) if total is not None else None,
+            "percent": round(used / total * 100, 1) if used is not None and total else None}
+
+GPU_VENDORS = {"0x10de": "NVIDIA", "0x1002": "AMD", "0x1022": "AMD", "0x8086": "Intel"}
+
+def pci_model(path: str, vendor: str, device_id: str) -> str:
+    """Resolve a friendly PCI name without making lspci mandatory."""
+    address = os.path.basename(path)
+    description = run(["lspci", "-D", "-s", address])
+    if description:
+        # Drop the PCI address and controller class while preserving the model.
+        description = re.sub(r"^[^ ]+\s+", "", description).split("[", 1)[0].strip()
+        if ": " in description:
+            description = description.split(": ", 1)[1]
+        if description:
+            return description
+    return f"{vendor} GPU (device {device_id or 'unknown'})"
+
+def sysfs_gpu_power(path: str) -> float | None:
+    """Read instantaneous/average hwmon power; Linux exports these in microwatts."""
+    candidates = glob.glob(os.path.join(path, "hwmon/hwmon*/power1_average"))
+    candidates += glob.glob(os.path.join(path, "hwmon/hwmon*/power1_input"))
+    for candidate in candidates:
+        value = number(candidate)
+        if value is not None and value >= 0:
+            return round(value / 1_000_000, 2)
+    return None
+
+def nvidia_smi_rows(enabled: bool = True) -> dict[str, list[str]]:
+    if not enabled:
+        return {}
+    output = run(["nvidia-smi", "--query-gpu=pci.bus_id,name,power.draw,utilization.gpu,memory.used",
+                  "--format=csv,noheader,nounits"])
+    rows = {}
+    for line in output.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) == 5:
+            # Domain formatting differs between sysfs and nvidia-smi; bus/device/function is stable.
+            rows[parts[0].lower().split(":", 1)[-1]] = parts
+    return rows
+
+def gpus(pci_root: str = "/sys/bus/pci/devices") -> list[dict[str, Any]]:
+    """Inventory display controllers through PCI/sysfs and enrich vendor telemetry."""
+    devices = []
+    for path in sorted(glob.glob(os.path.join(pci_root, "*"))):
+        device_class = read(os.path.join(path, "class")).lower()
+        if device_class.startswith("0x03"):
+            devices.append(path)
+    # Avoid waking a runtime-suspended NVIDIA dGPU just to ask for telemetry.
+    query_nvidia = any(read(os.path.join(path, "vendor")).lower() == "0x10de"
+                       and read(os.path.join(path, "power/runtime_status")) not in {"suspended", "suspending"}
+                       for path in devices)
+    smi_rows = nvidia_smi_rows(query_nvidia)
+    results = []
+    for path in devices:
+        address = os.path.basename(path)
+        vendor_id = read(os.path.join(path, "vendor")).lower()
+        device_id = read(os.path.join(path, "device")).lower()
+        vendor = GPU_VENDORS.get(vendor_id, f"PCI vendor {vendor_id or 'unknown'}")
+        runtime = read(os.path.join(path, "power/runtime_status")) or "unknown"
+        control = read(os.path.join(path, "power/control")) or "unknown"
+        utilization = number(os.path.join(path, "gpu_busy_percent"))
+        power, memory, name = sysfs_gpu_power(path), None, pci_model(path, vendor, device_id)
+        smi = smi_rows.get(address.lower().split(":", 1)[-1]) if vendor == "NVIDIA" else None
+        if smi:
+            name = smi[1] or name
+            power = numeric(smi[2]) if numeric(smi[2]) is not None else power
+            utilization, memory = numeric(smi[3]), numeric(smi[4])
+        telemetry_active = (utilization or 0) > 0 or (memory or 0) > 10
+        if runtime in {"suspended", "suspending"}:
+            state = "suspended"
+        elif runtime == "active" and utilization is not None:
+            state = "active" if telemetry_active else "idle"
+        elif runtime == "active":
+            state = "active"
+        elif runtime in {"idle", "resuming"}:
+            state = "idle"
+        else:
+            state = "unavailable"
+        results.append({"name": name, "vendor": vendor, "vendor_id": vendor_id,
+                        "device_id": device_id, "pci_address": address, "state": state,
+                        "power_w": power, "utilization_percent": utilization,
+                        "memory_mib": memory, "runtime_status": runtime,
+                        "power_control": control,
+                        "prevents_runtime_suspend": runtime == "active" and control == "on"})
+    return results
+
+def usb_devices() -> list[dict[str, str]]:
+    result = []
+    for control_path in glob.glob("/sys/bus/usb/devices/*/power/control"):
+        base, control = str(Path(control_path).parents[1]), read(control_path)
+        manufacturer, product = read(os.path.join(base, "manufacturer")), read(os.path.join(base, "product"))
+        name = " ".join(p for p in (manufacturer, product) if p).strip()
+        if not name:
+            vendor, device = read(os.path.join(base, "idVendor")), read(os.path.join(base, "idProduct"))
+            name = f"USB {vendor}:{device}" if vendor or device else os.path.basename(base)
+        result.append({"name": name, "path": os.path.basename(base), "power_control": control or "unknown"})
+    return result
+
+def radios() -> list[str]:
+    output = run(["rfkill", "--json"])
+    try:
+        devices = json.loads(output).get("rfkilldevices", [])
+        return sorted(set(str(d.get("type", "radio")) for d in devices if str(d.get("soft", "blocked")).lower() == "unblocked" and str(d.get("hard", "blocked")).lower() == "unblocked"))
+    except (json.JSONDecodeError, AttributeError): return []
+
+def collect_snapshot(sysfs_root: str, top: int, sample_seconds: float = 5.0) -> dict[str, Any]:
+    bats, ac = batteries(sysfs_root), ac_connected(sysfs_root)
+    processes, cpu_activity = process_activity(sample_seconds, top)
+    temperatures, fan = thermal()
+    discharging = [b for b in bats if b.status.lower() == "discharging"]
+    rates = [b.power_w for b in discharging if b.power_w is not None and b.power_w > 0]
+    energies = [b.energy_now_wh for b in discharging if b.energy_now_wh is not None]
+    discharge = sum(rates) if rates and len(rates) == len(discharging) else None
+    charging = [b for b in bats if b.status.lower() == "charging"]
+    charge_rates = [b.power_w for b in charging if b.power_w is not None and b.power_w > 0]
+    charge = sum(charge_rates) if charge_rates and len(charge_rates) == len(charging) else None
+    runtime = sum(energies) / discharge * 3600 if discharge and len(energies) == len(discharging) else None
+    capacities, healths = [b.capacity for b in bats if b.capacity is not None], [b.health for b in bats if b.health is not None]
+    return {"schema_version": VERSION, "timestamp": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"), "ac_connected": ac,
+            "battery": {"devices": [asdict(b) for b in bats], "percentage": round(sum(capacities) / len(capacities), 1) if capacities else None,
+                        "status": ", ".join(sorted(set(b.status for b in bats))) if bats else "Unavailable",
+                        "discharge_w": round(discharge, 2) if discharge is not None else None,
+                        "charge_w": round(charge, 2) if charge is not None else None,
+                        "runtime_seconds": round(runtime) if runtime is not None else None,
+                        "health_percent": round(sum(healths) / len(healths), 1) if healths else None},
+            "power_profile": profile(), "cpu": {"governor": cpu_governor(), "activity_percent": cpu_activity,
+            "load_1m": round(os.getloadavg()[0], 2) if hasattr(os, "getloadavg") else None},
+            "temperatures": temperatures, "peak_temperature_c": max((t["celsius"] for t in temperatures), default=None), "fan": fan,
+            "memory": memory_summary(), "gpus": gpus(), "usb_devices": usb_devices(), "radios_on": radios(),
+            "top_processes": processes, "process_sample_seconds": sample_seconds}
+
+class View:
+    def __init__(self, color: bool): self.color = color
+    def c(self, text: str, code: str) -> str: return f"{code}{text}{RESET}" if self.color else text
+    def heading(self, title: str) -> None: print(f"\n{self.c(title.upper(), BOLD + CYAN)}\n{self.c('─' * 68, DIM)}")
+    def row(self, label: str, value: str) -> None: print(f"  {label:<22} {value}")
+
+def recommendations(data: dict[str, Any]) -> list[str]:
+    notes, processes = [], data["top_processes"]
+    gpu_data = data.get("gpus", data.get("nvidia_gpus", []))
+    blocked = [g for g in gpu_data if g["prevents_runtime_suspend"]]
+    active = [g for g in gpu_data if g["state"] == "active" and (g["power_w"] or 0) >= 8]
+    forced = [d for d in data["usb_devices"] if d["power_control"] == "on"]
+    if blocked:
+        gpu = blocked[0]
+        notes.append(f"{gpu['vendor']} GPU runtime suspend appears blocked: PCI power/control is set to 'on'.")
+    elif active:
+        gpu = active[0]
+        notes.append(f"{gpu['vendor']} GPU is active and drawing {gpu['power_w']:.1f} W.")
+    if processes and processes[0]["cpu_percent"] >= 15:
+        p = processes[0]; notes.append(f"{p['command']} averaged {p['cpu_percent']:.1f}% CPU during the sample; sustained CPU work can increase drain.")
+    if forced: notes.append(f"USB autosuspend is disabled for {', '.join(d['name'] for d in forced[:3])} (power/control='on').")
+    return notes or ["Nothing suspicious was detected in this sample."]
+
+def render(data: dict[str, Any], no_color: bool = False) -> None:
+    view = View(sys.stdout.isatty() and not no_color and not os.getenv("NO_COLOR"))
+    print(view.c("♥ LoveBattery", BOLD + RED), view.c("— Linux power snapshot", DIM))
+    print(view.c(f"  {data['timestamp'].replace('T', ' ')[:19]}", DIM))
+    ac = data["ac_connected"]
+    view.row("AC:", view.c("Connected", GREEN) if ac is True else view.c("Disconnected", YELLOW) if ac is False else "Unavailable")
+    view.heading("Battery")
+    bats = data["battery"]["devices"]
+    if not bats: view.row("Status", "No battery detected (desktop, VM, or unsupported driver)")
+    for bat in bats:
+        capacity = bat["capacity"]; color = GREEN if (capacity or 0) > 40 else YELLOW if (capacity or 0) > 15 else RED
+        view.row(f"{bat['name']} level", f"{view.c(one_decimal(capacity, '%'), color)}  •  {bat['status']}")
+        view.row("Energy", f"{one_decimal(bat['energy_now_wh'], ' Wh')} / {one_decimal(bat['energy_full_wh'], ' Wh')}")
+        view.row("Health", one_decimal(bat["health"], "% of design")); view.row("Cycles / voltage", f"{bat['cycles'] if bat['cycles'] is not None else '—'} / {one_decimal(bat['voltage_v'], ' V')}")
+    view.row("System discharge", one_decimal(data["battery"]["discharge_w"], " W") if ac is False else "— (not discharging)")
+    if data["battery"].get("charge_w") is not None:
+        view.row("Battery charge rate", one_decimal(data["battery"]["charge_w"], " W"))
+    view.row("Runtime estimate", human_duration(data["battery"]["runtime_seconds"]) if ac is False else "—")
+    view.heading("Top likely battery eaters")
+    print(f"  {'PROCESS':<29} {'PID':>7} {'CPU':>8} {'MEMORY':>10}")
+    for row in data["top_processes"]: print(f"  {row['command']:<29} {row['pid']:>7} {row['cpu_percent']:>7.1f}% {row['memory_mib']:>8.0f}M")
+    if not data["top_processes"]: print("  Process data unavailable")
+    print(view.c(f"  Estimated from a {data['process_sample_seconds']:.1f}s activity sample; CPU activity is not direct per-process wattage.", DIM))
+    view.heading("Power environment")
+    view.row("Power profile", data["power_profile"]); view.row("CPU governor / activity", f"{data['cpu']['governor']} / {one_decimal(data['cpu']['activity_percent'], '%')}")
+    view.row("Load / memory", f"{one_decimal(data['cpu']['load_1m'])} / {one_decimal(data['memory']['percent'], '% used')}")
+    view.row("Peak temperature", one_decimal(data["peak_temperature_c"], " °C")); view.row("Fan", data["fan"])
+    gpu_data = data.get("gpus", data.get("nvidia_gpus", []))
+    view.heading("GPU")
+    if not gpu_data:
+        view.row("Status", "No supported GPU telemetry detected")
+    for gpu in gpu_data:
+        power = f"{gpu['power_w']:.1f} W" if gpu["power_w"] is not None else "power unavailable"
+        detail = f"{gpu['vendor']} • {gpu['state']} • {power}"
+        detail += " • runtime suspend blocked (control=on)" if gpu["prevents_runtime_suspend"] else (f" • runtime {gpu['runtime_status']}" if gpu["runtime_status"] != "unknown" else "")
+        view.row(gpu["name"][:22], detail)
+    view.heading("USB power")
+    forced = [d for d in data["usb_devices"] if d["power_control"] == "on"]
+    for device in forced: view.row(device["name"][:22], "on (autosuspend disabled)")
+    if not forced: view.row("Always-on devices", "None detected")
+    auto_count = sum(d["power_control"] == "auto" for d in data["usb_devices"])
+    if auto_count: view.row("Autosuspend enabled", f"{auto_count} USB device(s)")
+    if data["radios_on"]: view.row("Radios on", ", ".join(data["radios_on"]))
+    view.heading("Quick read")
+    for index, note in enumerate(recommendations(data)): view.row("Finding" if index == 0 else "", note)
+    print()
+
+def save_dir() -> Path:
+    return Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "lovebattery" / "snapshots"
+
+def valid_save_name(name: str) -> bool: return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name))
+
+def save_snapshot(name: str, data: dict[str, Any]) -> Path:
+    if not valid_save_name(name): raise ValueError("snapshot names may contain letters, numbers, '.', '_' and '-' (max 64 characters)")
+    directory = save_dir(); directory.mkdir(parents=True, exist_ok=True)
+    path, temporary = directory / f"{name}.json", directory / f".{name}.{os.getpid()}.tmp"
+    temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8"); temporary.replace(path)
+    return path
+
+def load_snapshot(name: str) -> dict[str, Any]:
+    if not valid_save_name(name): raise ValueError("invalid snapshot name")
+    try: return json.loads((save_dir() / f"{name}.json").read_text(encoding="utf-8"))
+    except FileNotFoundError as exc: raise ValueError(f"snapshot '{name}' does not exist; use --list-saves") from exc
+    except json.JSONDecodeError as exc: raise ValueError(f"snapshot '{name}' is not valid JSON") from exc
+
+def list_saves() -> int:
+    print("Saved snapshots:\n"); paths = sorted(save_dir().glob("*.json")) if save_dir().exists() else []
+    if not paths: print("  (none)"); return 0
+    for path in paths:
+        try: timestamp = json.loads(path.read_text(encoding="utf-8")).get("timestamp", "unknown"); print(f"  {path.stem:<20} {timestamp.replace('T', ' ')[:16]}")
+        except (OSError, json.JSONDecodeError): print(f"  {path.stem:<20} unreadable")
+    return 0
+
+def pct_change(old: float | None, new: float | None) -> str:
+    return "—" if old is None or new is None or old == 0 else f"{(new - old) / abs(old) * 100:+.1f}%"
+
+def peak_gpu(data: dict[str, Any]) -> float | None:
+    gpu_data = data.get("gpus", data.get("nvidia_gpus", []))
+    values = [g.get("power_w") for g in gpu_data if g.get("power_w") is not None]
+    return sum(values) if values else None
+
+def compare_snapshots(first_name: str, second_name: str, no_color: bool = False) -> int:
+    first, second = load_snapshot(first_name), load_snapshot(second_name); view = View(sys.stdout.isatty() and not no_color and not os.getenv("NO_COLOR"))
+    print(view.c("POWER COMPARISON", BOLD + CYAN)); print(view.c("─" * 76, DIM)); print(f"  {'':<24} {first_name:>15.15} {second_name:>15.15} {'change':>15}")
+    rows = [("Battery discharge", first["battery"].get("discharge_w"), second["battery"].get("discharge_w"), "W", True),
+            ("CPU temperature", first.get("peak_temperature_c"), second.get("peak_temperature_c"), "°C", False),
+            ("GPU power", peak_gpu(first), peak_gpu(second), "W", True),
+            ("CPU activity", first["cpu"].get("activity_percent"), second["cpu"].get("activity_percent"), "%", False),
+            ("Memory used", first["memory"].get("percent"), second["memory"].get("percent"), "%", False)]
+    for label, old, new, unit, percentage in rows:
+        change = "—" if old is None or new is None else pct_change(old, new) if percentage else f"{new - old:+.1f} {unit}"
+        print(f"  {label:<24} {one_decimal(old, ' ' + unit):>15} {one_decimal(new, ' ' + unit):>15} {change:>15}")
+    old_w, new_w = first["battery"].get("discharge_w"), second["battery"].get("discharge_w"); print()
+    if old_w is not None and new_w is not None and abs(old_w - new_w) >= .2:
+        winner = second_name if new_w < old_w else first_name; print(f"  {winner} used less battery power in these snapshots."); print(view.c("  Snapshot conditions vary; repeat samples improve confidence.", DIM))
+    else: print("  Available battery-discharge data does not justify choosing a lower-power snapshot.")
+    return 0
+
+def watch(args: argparse.Namespace) -> int:
+    interval, first = args.watch, True
+    try:
+        while True:
+            started = time.monotonic(); data = collect_snapshot(args.sysfs_root, args.top, min(5.0, interval))
+            if not first or sys.stdout.isatty(): sys.stdout.write("\033[2J\033[H")
+            first = False; render(data, args.no_color); sys.stdout.flush(); time.sleep(max(0, interval - (time.monotonic() - started)))
+    except KeyboardInterrupt: print("\nLoveBattery stopped."); return 0
+
+def build_parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(description="A clean, one-command Linux battery analyzer")
+    result.add_argument("--top", type=int, default=8, metavar="N", help="number of active processes to show (default: 8)")
+    result.add_argument("--watch", nargs="?", type=float, const=3.0, metavar="SECONDS", help="continuously refresh; optional interval defaults to 3 seconds")
+    result.add_argument("--json", action="store_true", help="output one snapshot as valid JSON")
+    result.add_argument("--save", metavar="NAME", help="save a compact JSON snapshot under NAME")
+    result.add_argument("--compare", nargs=2, metavar=("FIRST", "SECOND"), help="compare two saved snapshots")
+    result.add_argument("--list-saves", action="store_true", help="list names and times of saved snapshots")
+    result.add_argument("--no-color", action="store_true", help="disable ANSI color")
+    result.add_argument("--sample", type=float, default=5.0, metavar="SECONDS", help="process sampling duration for one-shot reports (default: 5)")
+    result.add_argument("--sysfs-root", default="/sys/class/power_supply", help=argparse.SUPPRESS)
+    return result
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.top = max(1, min(args.top, 30))
+    args.sample = max(.1, min(args.sample, 10.0))
+    if args.watch is not None and args.watch < .5: parser.error("--watch interval must be at least 0.5 seconds")
+    if sum((args.watch is not None, args.json, args.save is not None, args.compare is not None, args.list_saves)) > 1: parser.error("choose only one of --watch, --json, --save, --compare, or --list-saves")
+    try:
+        if args.list_saves: return list_saves()
+        if args.compare: return compare_snapshots(*args.compare, no_color=args.no_color)
+        if args.watch is not None: return watch(args)
+        data = collect_snapshot(args.sysfs_root, args.top, args.sample)
+        print(json.dumps(data, indent=2)) if args.json else render(data, args.no_color)
+        if args.save: print(f"Saved snapshot '{args.save}' to {save_snapshot(args.save, data)}")
+        return 0
+    except (OSError, ValueError) as exc: print(f"LoveBattery: {exc}", file=sys.stderr); return 2
+
+if __name__ == "__main__": raise SystemExit(main())
